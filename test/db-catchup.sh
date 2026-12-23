@@ -30,15 +30,20 @@ cleanup() {
 }
 trap cleanup EXIT
 
-sql() { docker exec -i "$CONTAINER" psql -U postgres -d postgres -v ON_ERROR_STOP=1 -Atq "$@"; }
+sql() { docker exec -i "$CONTAINER" psql -U postgres -d postgres -v ON_ERROR_STOP=1 -Atq; }
 
 # ---------------------------------------------------------------------------
 # Throwaway Postgres
 # ---------------------------------------------------------------------------
 docker rm -f "$CONTAINER" >/dev/null 2>&1 || true
 docker run -d --name "$CONTAINER" -p "${PORT}:5432" -e POSTGRES_PASSWORD=postgres "$IMAGE" >/dev/null
+# Ready means reachable over TCP. The image first runs a setup-time server
+# that listens on the unix socket only and is then restarted; a socket-only
+# probe can succeed against that one, and the next statement lands in the
+# restart.
 for _ in $(seq 1 60); do
-  if printf 'select 1;' | sql >/dev/null 2>&1; then break; fi
+  if docker exec "$CONTAINER" pg_isready -q -h 127.0.0.1 -U postgres >/dev/null 2>&1 \
+     && printf 'select 1;' | sql >/dev/null 2>&1; then break; fi
   sleep 1
 done
 printf 'select 1;' | sql >/dev/null || { echo "postgres did not come up"; exit 1; }
@@ -131,6 +136,11 @@ SQL
   done
 }
 
+expect_columns() {   # $1 = label, $2 = the exact `columns` output wanted
+  local got; got=$(columns)
+  if [ "$got" = "$2" ]; then echo "PASS  schema complete ($1)"; else echo "FAIL  schema: $got"; FAIL=$((FAIL + 1)); fi
+}
+
 columns() { printf "select table_name || '.' || column_name from information_schema.columns where table_schema='public' order by 1;" | sql | tr '\n' ' '; }
 
 expect() {   # $1 = label, $2 = output, $3.. = "+text" must appear / "-text" must not
@@ -158,7 +168,7 @@ expect "contiguous history replays as before" "$out" \
   "+this DB sits just before ${V2}" \
   "-SKIPPED" \
   "+Catch-up complete"
-[ "$(columns)" = "$FULL" ] && echo "PASS  schema complete (contiguous)" || { echo "FAIL  schema: $(columns)"; FAIL=$((FAIL + 1)); }
+expect_columns "contiguous" "$FULL"
 
 # --- 2. out of order, stray migration LAST (a branch's own file) -----------
 reset_db "$V1" "$V6"
@@ -169,7 +179,7 @@ expect "stray migration at the end of history" "$out" \
   "+${V6}  ${V6}_last.sql" \
   "+42701" \
   "+Catch-up complete"
-[ "$(columns)" = "$FULL" ] && echo "PASS  schema complete (stray last)" || { echo "FAIL  schema: $(columns)"; FAIL=$((FAIL + 1)); }
+expect_columns "stray last" "$FULL"
 
 # --- 3. out of order, stray migration in the MIDDLE -----------------------
 reset_db "$V1" "$V4"
@@ -181,7 +191,7 @@ expect "stray migration in the middle of history" "$out" \
   "+${V4}  ${V4}_branch.sql" \
   "+42P07" \
   "+Catch-up complete"
-[ "$(columns)" = "$FULL" ] && echo "PASS  schema complete (stray middle)" || { echo "FAIL  schema: $(columns)"; FAIL=$((FAIL + 1)); }
+expect_columns "stray middle" "$FULL"
 
 # --- 4. real drift is still refused ---------------------------------------
 # t is a VIEW here, so 2's ALTER TABLE fails with 42809 (wrong object type):
@@ -252,7 +262,7 @@ expect "misleading text does not veto a complete contiguous plan" "$out" \
   "-23502" \
   "-SKIPPED" \
   "+Catch-up complete"
-[ "$(columns)" = "p.key p.kind s.key s.kind " ] && echo "PASS  schema complete (misleading text)" || { echo "FAIL  schema: $(columns)"; FAIL=$((FAIL + 1)); }
+expect_columns "misleading text" "p.key p.kind s.key s.kind "
 
 echo
 echo "passed ${PASS}, failed ${FAIL}"

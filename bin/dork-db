@@ -111,6 +111,12 @@ warn()  { printf '\n!!! %s\n' "$*" >&2; }
 # Continuation lines of a warn() block - no blank line, aligned under it.
 more()  { printf '    %s\n' "$*" >&2; }
 abort() { printf '\nERROR: %s\n' "$*" >&2; exit 1; }
+# First N lines of stdin - reading ALL of it, which is the point. `head -N`
+# exits after N lines; the writer upstream then dies of SIGPIPE, pipefail
+# turns that into a failed pipeline, and set -e ended the whole run with
+# exit 141 in the middle of a report - but only when the list being
+# shortened was long, i.e. exactly when the report mattered.
+first_lines() { awk -v n="$1" 'NR <= n'; }
 # ask: yes/no prompt that RETURNS the answer (0 = yes) so the caller can offer
 # a fallback. confirm: the same prompt when "no" means stop.
 ask() {
@@ -145,6 +151,16 @@ receipt_path() {
   chmod 700 "$dir" || return 1
   printf '%s/%s' "$dir" "$1"
 }
+
+# Scratch files (schema listings, materialized migrations, PR bodies) all go
+# in one private directory that is removed on ANY exit - an abort half-way
+# through used to leave them behind in $TMPDIR. Created once at the top
+# level: most callers run inside $(...), and a subshell could neither create
+# it for its parent nor clean it up. Receipts above are deliberately not in
+# here.
+DDB_TMPDIR=$(mktemp -d "${TMPDIR:-/tmp}/dork-db.XXXXXX") || abort "Could not create a temporary directory."
+trap 'rm -rf "$DDB_TMPDIR"' EXIT
+tmpfile() { mktemp "$DDB_TMPDIR/XXXXXX"; }
 
 # Supabase CLI 3.x renamed the scope flags: `--linked` became `--remote`, and
 # `--local` is the default (both old spellings warn now and go away in v4).
@@ -287,7 +303,14 @@ local_db_reachable() { printf 'select 1;\n' | psql_local -Atq >/dev/null 2>&1; }
 # Migration files and versions
 # =============================================================================
 
-migration_files()   { ls supabase/migrations/*.sql 2>/dev/null | sort; }
+# Every migration file, sorted, one per line; nothing (and still 0) when
+# there are none.
+migration_files() {
+  local f
+  for f in supabase/migrations/*.sql; do
+    if [ -e "$f" ]; then printf '%s\n' "$f"; fi
+  done | sort
+}
 
 # =============================================================================
 # ACL reset (squash Step 4c)
@@ -376,7 +399,7 @@ acl_reset_insert() {
     more "REVOKEs stay fenced (squash-append) for this baseline; the Step 6 gate still checks ACLs."
     return 0
   fi
-  local tmp; tmp=$(mktemp)
+  local tmp; tmp=$(tmpfile)
   { head -n $((first_acl - 1)) "$file"; acl_reset_sql; echo; tail -n +"$first_acl" "$file"; } > "$tmp"
   mv "$tmp" "$file"
   log "Step 4c: inserted the ACL reset ahead of the GRANT block (before line ${first_acl})"
@@ -391,11 +414,11 @@ acl_reset_insert() {
 # other stale DDL still fails the Step 6 gate loudly.
 prune_append_blocks() {
   local blocks="$1" baseline="$2"
-  local created; created=$(mktemp)
+  local created; created=$(tmpfile)
   grep -ioE '^CREATE (OR REPLACE )?(UNLOGGED |FOREIGN |MATERIALIZED )?(TABLE|VIEW|SEQUENCE)( IF NOT EXISTS)? "?public"?\."?[A-Za-z0-9_]+' "$baseline" \
     | sed -E 's/.*\."?//' | sort -u > "$created" || true
-  local pruned; pruned=$(mktemp)
-  local kept; kept=$(mktemp)
+  local pruned; pruned=$(tmpfile)
+  local kept; kept=$(tmpfile)
   awk -v created="$created" -v pruned="$pruned" '
     BEGIN { while ((getline n < created) > 0) have[n] = 1 }
     /^(GRANT|REVOKE) / && match($0, / ON (TABLE |SEQUENCE )?"?public"?\."?[A-Za-z0-9_]+/) {
@@ -432,7 +455,13 @@ baseline_file() {
   migration_files | head -1 || true
 }
 baseline_version()  { local f; f=$(baseline_file); [ -n "$f" ] && version_of "$f"; return 0; }
-file_for_version()  { ls "supabase/migrations/$1"_*.sql 2>/dev/null | head -1 || true; }
+file_for_version() {
+  local f
+  for f in "supabase/migrations/$1"_*.sql; do
+    if [ -e "$f" ]; then printf '%s\n' "$f"; return 0; fi
+  done
+  return 0
+}
 
 applied_versions_local() { psql_local_query "select version from supabase_migrations.schema_migrations order by version;"; }
 max_applied_local()      { applied_versions_local | tail -1; }
@@ -513,7 +542,7 @@ baseline_gaps_against() {
   [ -n "$actual" ] || return 1   # stack down, or no public schema at all - unknown
 
   local declared_f actual_f dropped_f
-  declared_f=$(mktemp); actual_f=$(mktemp); dropped_f=$(mktemp)
+  declared_f=$(tmpfile); actual_f=$(tmpfile); dropped_f=$(tmpfile)
   # Baselines are `supabase db dump` output: CREATE TABLE [IF NOT EXISTS]
   # "public"."t" ( followed by one "col" ... line per column until a line
   # starting with ')'. Constraint lines don't start with a quote, so they
@@ -566,7 +595,7 @@ baseline_post_drops() {
     for tag in $DROPS_TAGS; do
       grep -Eio -- "--[[:space:]]*${tag}:drops[[:space:]]+.*\$" "$f" 2>/dev/null \
         | sed -E "s/^.*${tag}:drops[[:space:]]+//" \
-        | tr ' \t' '\n\n' \
+        | tr ' ' '\n' | tr '\t' '\n' \
         | while read -r tok; do
             [ -n "$tok" ] || continue
             case "$tok" in
@@ -581,7 +610,7 @@ baseline_post_drops() {
     grep -Eio 'drop[[:space:]]+table[[:space:]]+(if[[:space:]]+exists[[:space:]]+)?("?public"?\.)?"?[a-z0-9_]+"?' "$f" 2>/dev/null \
       | sed -E 's/.*[. ]"?([a-z0-9_]+)"?$/\1/' \
       | while read -r t; do
-          [ -n "$t" ] && grep -E "^${t}\." "$declared_f" 2>/dev/null || true
+          if [ -n "$t" ]; then grep -E "^${t}\." "$declared_f" 2>/dev/null || true; fi
         done
 
     # alter table [public.]<t> ... drop column [if exists] <c>
@@ -603,7 +632,7 @@ report_baseline_gaps_local() {
   fi
   local n; n=$(printf '%s\n' "$gaps" | wc -l | tr -d ' ')
   warn "The local schema is MISSING ${n} column(s)/table(s) that the baseline $(baseline_version) declares, e.g.:"
-  printf '%s\n' "$gaps" | head -8 | sed 's/^/      /' >&2
+  printf '%s\n' "$gaps" | first_lines 8 | sed 's/^/      /' >&2
   [ "$n" -gt 8 ] && echo "      ... and $((n - 8)) more" >&2
   return 1
 }
@@ -639,7 +668,7 @@ parse_drift() {
     # "no drift". Anything without a migrations array is a failure.
     if ! printf '%s' "$raw" | jq -e '(.migrations | type) == "array"' >/dev/null 2>&1; then
       warn "'supabase migration list ${scope}' did not return a migration list:"
-      printf '%s\n' "$raw" | jq -r '.error.message // .' 2>/dev/null | head -5 >&2
+      printf '%s\n' "$raw" | jq -r '.error.message // .' 2>/dev/null | first_lines 5 >&2
       return 1
     fi
     printf '%s' "$raw" | jq -r '
@@ -657,7 +686,7 @@ parse_drift() {
   # a blank Local cell = drift "R" material, a blank Remote cell = "L".
   # CLI 3.x names the second column after the target ("Local DB" for
   # --local) instead of "Remote", so accept either.
-  if printf '%s' "$raw" | grep -qE 'Local[[:space:]]*\|[[:space:]]*(Remote|Local DB)'; then
+  if grep -qE 'Local[[:space:]]*\|[[:space:]]*(Remote|Local DB)' <<<"$raw"; then
     printf '%s\n' "$raw" | awk -F'|' '
       {
         l = $1; r = $2
@@ -671,7 +700,7 @@ parse_drift() {
   fi
 
   warn "Unrecognized output from 'supabase migration list ${scope}' (neither JSON nor the pretty table - CLI version change?):"
-  printf '%s\n' "$raw" | head -5 >&2
+  printf '%s\n' "$raw" | first_lines 5 >&2
   return 1
 }
 
@@ -692,7 +721,7 @@ parse_drift() {
 # boundary date, keep the first. Order-independent, which matters because
 # rebases make `git log` order and author dates disagree.
 migration_ledger() {
-  local tmp; tmp=$(mktemp)
+  local tmp; tmp=$(tmpfile)
   git log --format='%H %ct' --diff-filter=D -- supabase/migrations/ 2>/dev/null \
   | while read -r sha ct; do
       # Skip a root commit (no parent tree to read).
@@ -732,7 +761,7 @@ migration_ledger() {
 # explainable.
 ledger_without_renamed() {   # stdin/stdout: "<version>\t<source>" lines
   local ledger_f renames_f
-  ledger_f=$(mktemp); renames_f=$(mktemp)
+  ledger_f=$(tmpfile); renames_f=$(tmpfile)
   cat > "$ledger_f"
   git log --format= -M --diff-filter=R --name-status -- supabase/migrations/ 2>/dev/null \
   | awk -F'\t' '$1 ~ /^R/ && $2 ~ /\.sql$/ && $3 ~ /\.sql$/ {
@@ -780,17 +809,17 @@ ledger_load() {
   while IFS="$(printf '\t')" read -r v src; do
     [ -n "$v" ] || continue
     [ "$v" -le "$baseline" ] || continue
-    DDB_L_VER[$DDB_L_N]="$v"
-    DDB_L_SRC[$DDB_L_N]="$src"
+    DDB_L_VER[DDB_L_N]="$v"
+    DDB_L_SRC[DDB_L_N]="$src"
     DDB_L_N=$((DDB_L_N + 1))
   done < <(migration_ledger)
   [ "$DDB_L_N" -gt 0 ] || return 1
 
-  DDB_L_DIR=$(mktemp -d)
+  DDB_L_DIR=$(mktemp -d "$DDB_TMPDIR/ledger.XXXXXX")
   i=0
   while [ "$i" -lt "$DDB_L_N" ]; do
     src="${DDB_L_SRC[$i]}"
-    DDB_L_SQL[$i]="$DDB_L_DIR/$(printf '%04d' "$i").sql"
+    DDB_L_SQL[i]="$DDB_L_DIR/$(printf '%04d' "$i").sql"
     case "$src" in
       git:*)  git show "${src#git:}" > "${DDB_L_SQL[$i]}" 2>/dev/null || return 1 ;;
       file:*) cp "${src#file:}" "${DDB_L_SQL[$i]}" || return 1 ;;
@@ -831,7 +860,8 @@ ledger_stream() {  # listed entries concatenated to stdout, in list order
 # what lets the sparse probe tell a collision from real drift.
 trial_apply() {
   local out rc=0
-  out=$(mktemp)
+  out=$(tmpfile)
+  # shellcheck disable=SC2016  # $ddb_probe$ is a Postgres dollar-quote tag
   {
     ledger_stream "$1"
     printf '\nDO $ddb_probe$ BEGIN RAISE EXCEPTION %s; END $ddb_probe$;\n' "'DDB_TRIAL_ROLLBACK'"
@@ -853,8 +883,9 @@ trial_apply() {
 DDB_TRIAL_GAPS=""
 trial_apply_gaps() {
   local out cols
-  out=$(mktemp)
+  out=$(tmpfile)
   DDB_TRIAL_GAPS=""
+  # shellcheck disable=SC2016  # $ddb_probe$ is a Postgres dollar-quote tag
   {
     ledger_stream "$1"
     printf "\nselect 'DDB_TRIAL_COL ' || table_name || '.' || column_name from information_schema.columns where table_schema = 'public';\n"
@@ -964,7 +995,7 @@ ledger_probe_sparse() {
 ledger_gap_anchor() {
   local gaps="$1" tables_f hits t c i
   [ -n "$gaps" ] || return 0
-  tables_f=$(mktemp)
+  tables_f=$(tmpfile)
   printf '%s\n' "$gaps" | cut -d. -f1 | sort -u > "$tables_f"
   i=0
   while [ "$i" -lt "$DDB_L_N" ]; do
@@ -973,7 +1004,7 @@ ledger_gap_anchor() {
     if [ -n "$hits" ]; then
       while IFS=. read -r t c; do
         [ -n "$t" ] || continue
-        printf '%s\n' "$hits" | grep -qxF "$t" || continue
+        grep -qxF "$t" <<<"$hits" || continue
         if grep -qwF "$c" "${DDB_L_SQL[$i]}"; then
           rm -f "$tables_f"; printf '%s\n' "$i"; return 0
         fi
@@ -1058,7 +1089,7 @@ local_schema_deep_check() {
   # a verdict, which is the failure mode this whole function exists to
   # prevent.
   [ "$rc" -ne 0 ] && return 2
-  printf '%s' "$out" | grep -q "No schema changes found" && return 0
+  grep -q "No schema changes found" <<<"$out" && return 0
 
   # The CLI publishes the drop statements as their own array - no SQL parsing.
   local json
@@ -1110,11 +1141,11 @@ verify_local_schema_deep() {
   case "$rc" in
     0) echo "  db diff --local --schema public: clean"; return 0 ;;
     2) warn "db diff --local --schema public could not run - schema NOT verified."
-       printf '%s\n' "$DDB_DEEP_DIFF" | head -10 >&2
+       printf '%s\n' "$DDB_DEEP_DIFF" | first_lines 10 >&2
        return 2 ;;
   esac
   warn "db diff --local --schema public is NOT clean. Residual differences:"
-  deep_diff_text | head -40 >&2
+  deep_diff_text | first_lines 40 >&2
   more "(A handful of local-only objects here is normal. Whole tables or columns is not -"
   more " if you see those, say so before running anything else.)"
   return 1
@@ -1201,7 +1232,7 @@ catchup_local() {
       return 0
     fi
     warn "Tables and columns line up, but ${DDB_DEEP_DROPS} object(s) the files declare are missing:"
-    deep_diff_missing_text | sed 's/^/      /' | head -20 >&2
+    deep_diff_missing_text | sed 's/^/      /' | first_lines 20 >&2
     more "Continuing into the replay - that is what restores stale function bodies and policies."
   fi
   [ "$gaps_rc" -eq 2 ] && abort "Could not read the local schema - refusing to guess. Is the local stack running?"
@@ -1240,7 +1271,7 @@ catchup_local() {
     left="$DDB_TRIAL_GAPS"
     if [ -n "$left" ]; then
       echo "  a contiguous run replays from ${DDB_L_VER[$DDB_L_START]}, but would still leave the schema missing"
-      echo "  $(printf '%s\n' "$left" | head -3 | tr '\n' ' ')- this DB applied something out of order"
+      echo "  $(printf '%s\n' "$left" | first_lines 3 | tr '\n' ' ')- this DB applied something out of order"
       contiguous=0
     fi
   fi
@@ -1265,7 +1296,7 @@ catchup_local() {
     # BEFORE anything is written, not discovered after the replay.
     if ! trial_apply_gaps "$DDB_L_PLAN" || [ -n "$DDB_TRIAL_GAPS" ]; then
       warn "The closest replay would still leave the schema short of the baseline, e.g.:"
-      printf '%s\n' "$DDB_TRIAL_GAPS" | head -8 | sed 's/^/      /' >&2
+      printf '%s\n' "$DDB_TRIAL_GAPS" | first_lines 8 | sed 's/^/      /' >&2
       abort "This DB has drifted in a way catch-up cannot repair automatically. Nothing was changed."
     fi
   fi
@@ -1278,9 +1309,12 @@ catchup_local() {
   local hostile
   # SQL line comments are ignored: a comment that only names CONCURRENTLY is safe.
   local f
+  # grep -q reads from a process substitution, not a pipe: it stops at the
+  # first match, and under pipefail the SIGPIPE that hands sed would turn a
+  # hit in a large file into "no match".
   hostile=$(for f in $(ledger_paths "$plan"); do
-    sed 's/--.*$//' "$f" 2>/dev/null |
-      grep -qiE 'concurrently|^[[:space:]]*(commit|rollback)[[:space:]]*;' &&
+    grep -qiE 'concurrently|^[[:space:]]*(commit|rollback)[[:space:]]*;' \
+      < <(sed 's/--.*$//' "$f" 2>/dev/null) &&
       printf '%s\n' "$f"
   done || true)
   if [ -n "$hostile" ]; then
@@ -1526,7 +1560,7 @@ repair() {
       warn "Tables and columns line up, but the local schema is MISSING ${DDB_DEEP_DROPS} object(s)"
       more "the migration files declare - policies, indexes, functions or grants, none of"
       more "which the column check can see. Each line names one your database lacks:"
-      deep_diff_missing_text | sed 's/^/      /' | head -20 >&2
+      deep_diff_missing_text | sed 's/^/      /' | first_lines 20 >&2
       echo
       echo "  Refusing to mark ${baseline} applied - that would record a lie and hide this."
       offer_catchup_local "$baseline"
@@ -1571,10 +1605,16 @@ offer_catchup_local() {
   # If no baseline row has been faked yet, the remaining rows still
   # truthfully say where this DB sits, and the probe can start there instead
   # of scanning.
-  local trusted=""
-  if supabase migration list --local >/dev/null 2>&1 && ! psql_local_query "select 1 from supabase_migrations.schema_migrations where version = '${baseline}';" | grep -q 1; then
-    trusted=$(max_applied_local)
-  fi
+  # The version is interpolated into SQL, and it comes from a file name: only
+  # a plain number is ever sent. Anything else skips the shortcut (full scan).
+  local trusted="" baseline_row=""
+  case "$baseline" in
+    *[!0-9]*) ;;
+    *) if supabase migration list --local >/dev/null 2>&1; then
+         baseline_row=$(psql_local_query "select 1 from supabase_migrations.schema_migrations where version = '${baseline}';" || true)
+         grep -q 1 <<<"$baseline_row" || trusted=$(max_applied_local)
+       fi ;;
+  esac
 
   if ask "Run catch-up now?"; then
     catchup_local "$trusted"
@@ -1613,7 +1653,7 @@ auto_repair_local() {
   # A DB that never ran the baseline was behind when the squash landed. There
   # is nothing safe to do here without a human - not even the stale-row
   # cleanup.
-  if [ -n "$baseline" ] && echo "$to_apply" | grep -qx "$baseline"; then
+  if [ -n "$baseline" ] && grep -qx "$baseline" <<<"$to_apply"; then
     warn "[auto-repair] This local DB was BEHIND when the current squash landed."
     echo "    It has no bookkeeping row for the baseline ${baseline}, and the migrations it"
     echo "    is missing were deleted by that squash - so 'migration up' has nothing to run."
@@ -1631,7 +1671,7 @@ auto_repair_local() {
   gaps=$(baseline_schema_gaps 2>/dev/null) || gaps=""
   if [ -n "$gaps" ]; then
     warn "[auto-repair] Bookkeeping says ${baseline} is applied, but this schema does not contain it."
-    echo "    Missing, e.g.: $(printf '%s\n' "$gaps" | head -3 | tr '\n' ' ')"
+    echo "    Missing, e.g.: $(printf '%s\n' "$gaps" | first_lines 3 | tr '\n' ' ')"
     echo "    Something recorded a baseline it had not actually run. Your local DB is behind"
     echo "    the migration files, which is why local and the linked project look different."
     echo
@@ -1656,7 +1696,7 @@ auto_repair_local() {
 
   if [ -n "$to_apply" ]; then
     warn "[auto-repair] local DB has unapplied migration(s):"
-    echo "$to_apply" | sed 's/^/    /'
+    printf '%s\n' "$to_apply" | sed 's/^/    /'
     # A pending file OLDER than the baseline cannot be ordered by
     # `migration up` - it needs a fresh timestamp first.
     local v oof
@@ -1725,7 +1765,7 @@ auto_deep_verify_local() {
          schema_stamp_write "$fp" dirty
          warn "[auto-repair] Your local schema is MISSING ${DDB_DEEP_DROPS} object(s) that supabase/migrations/ declares."
          more "Each line below names something the files define and your database lacks:"
-         deep_diff_missing_text | sed 's/^/      /' | head -15 >&2
+         deep_diff_missing_text | sed 's/^/      /' | first_lines 15 >&2
          echo
          echo "    Fix it with:   ${REPAIR_CMD} --local"
          echo "    (replays the missing migrations from git, in one transaction - NOT a db reset)"
@@ -1890,7 +1930,7 @@ cmd_squash() {
   if [ "$PREFLIGHT_DEEP_RC" -eq 1 ] && deep_check_found_missing; then
     warn "This machine's local schema is MISSING ${DDB_DEEP_DROPS} object(s) the migration files declare."
     more "Each line names something the files define and this database lacks:"
-    deep_diff_missing_text | sed 's/^/      /' | head -20 >&2
+    deep_diff_missing_text | sed 's/^/      /' | first_lines 20 >&2
     more "Squashing from here would repair local bookkeeping onto a schema that is"
     more "already wrong. Fix it first:  ${REPAIR_CMD} --local"
     abort "Aborted before anything was touched."
@@ -1911,7 +1951,8 @@ cmd_squash() {
     # branch here instead of making the caller remember. Any unrelated
     # uncommitted work comes along with `checkout -b` (migrations/ is already
     # verified clean above).
-    local BRANCH="squash-migrations-$(date +%Y-%m-%d)"
+    local BRANCH
+    BRANCH="squash-migrations-$(date +%Y-%m-%d)"
     if git show-ref --verify --quiet "refs/heads/${BRANCH}"; then
       local N=2
       while git show-ref --verify --quiet "refs/heads/${BRANCH}-${N}"; do N=$((N + 1)); done
@@ -1933,7 +1974,7 @@ cmd_squash() {
   supabase db dump --linked --data-only --schema supabase_migrations -f "$SNAPSHOT"
 
   # ---------- Step 3: extract auth.users triggers from current files ----------
-  local TRIGGERS; TRIGGERS=$(mktemp)
+  local TRIGGERS; TRIGGERS=$(tmpfile)
   log "Step 3: extracting auth.users trigger DDL from current migration files"
   # Single-line CREATE [OR REPLACE] TRIGGER ... ON "auth"."users" ... ; - the
   # common convention. A multi-line trigger DDL would need this extended.
@@ -1954,7 +1995,7 @@ cmd_squash() {
   # no longer exists). Fence such DDL between the squash-preserve markers and
   # it is re-PREPENDED to the next baseline. Prepended, not appended: the
   # dump body below it is what depends on the object existing.
-  local PRESERVED; PRESERVED=$(mktemp)
+  local PRESERVED; PRESERVED=$(tmpfile)
   log "Step 3b: extracting squash-preserve blocks from current migration files"
   awk '/^-- >>> squash-preserve/ { keep = 1 }
        keep             { print }
@@ -1974,7 +2015,7 @@ cmd_squash() {
   # relation's RESULTING ACL, never the REVOKE that produced it, so a
   # privilege removed on the linked project silently comes back on every
   # fresh database the moment the relation is created.
-  local APPENDED_BLOCKS; APPENDED_BLOCKS=$(mktemp)
+  local APPENDED_BLOCKS; APPENDED_BLOCKS=$(tmpfile)
   log "Step 3c: extracting squash-append blocks from current migration files"
   awk '/^-- >>> squash-append/ { keep = 1 }
        keep             { print }
@@ -1999,9 +2040,9 @@ cmd_squash() {
 
   # Identify the new baseline. `supabase migration squash` consolidates into
   # the LATEST existing migration file (rewriting it in place) rather than
-  # creating a new file - so detect via `ls` rather than `git status ??`.
+  # creating a new file - so detect via the file list rather than `git status ??`.
   local NEW_BASELINE
-  NEW_BASELINE=$(ls supabase/migrations/*.sql 2>/dev/null | sort | tail -1)
+  NEW_BASELINE=$(migration_files | tail -1)
   [ -z "$NEW_BASELINE" ] && abort "supabase/migrations/ is empty after squash."
   [ -f "$NEW_BASELINE" ] || abort "Detected baseline path '$NEW_BASELINE' does not exist."
   log "New baseline: $NEW_BASELINE"
@@ -2011,7 +2052,7 @@ cmd_squash() {
   # file" - an assumption broken by any branch migration whose timestamp
   # predates the squash.
   if ! grep -q '^-- dork-db:baseline' "$NEW_BASELINE"; then
-    local STAMPED; STAMPED=$(mktemp)
+    local STAMPED; STAMPED=$(tmpfile)
     {
       printf -- '-- dork-db:baseline (squashed %s by %s squash)\n' "$(date +%Y-%m-%d)" "$SELF"
       cat "$NEW_BASELINE"
@@ -2051,7 +2092,7 @@ cmd_squash() {
       log "Step 5b: squash-preserve blocks already in baseline. Skipping prepend."
     else
       log "Step 5b: re-prepending squash-preserve blocks to ${NEW_BASELINE}"
-      local PREPENDED; PREPENDED=$(mktemp)
+      local PREPENDED; PREPENDED=$(tmpfile)
       cat "$PRESERVED" "$NEW_BASELINE" > "$PREPENDED"
       mv "$PREPENDED" "$NEW_BASELINE"
       grep '^-- >>> squash-preserve' "$NEW_BASELINE" | sed 's/^/    /'
@@ -2078,7 +2119,7 @@ cmd_squash() {
   log "Step 6: validating baseline against the linked project (db diff --linked --schema public)"
   local DIFF_OUT
   DIFF_OUT=$(supabase db diff --linked --schema public 2>&1 || true)
-  if echo "$DIFF_OUT" | grep -q "No schema changes found"; then
+  if grep -q "No schema changes found" <<<"$DIFF_OUT"; then
     echo "  ok: db diff is clean"
   else
     printf '\n%s\n\n' "$DIFF_OUT"
@@ -2102,7 +2143,8 @@ cmd_squash() {
   # instead of leaving them as copy-paste steps. Everything above this line
   # already succeeded (diff gate clean, local + linked repaired), so this is
   # bookkeeping.
-  local COMMIT_MSG="Squash migrations into $(basename "${NEW_BASELINE}" .sql)"
+  local COMMIT_MSG
+  COMMIT_MSG="Squash migrations into $(basename "${NEW_BASELINE}" .sql)"
   local PR_URL=""
   local TEAMMATE_NOTE; TEAMMATE_NOTE=$(build_teammate_note)
 
@@ -2138,7 +2180,8 @@ cmd_squash() {
         echo "  PR already open: ${PR_URL}"
         open_url "$PR_URL"
       else
-        local PR_BODY; PR_BODY=$(mktemp)
+        local PR_BODY; PR_BODY=$(tmpfile)
+        # shellcheck disable=SC2016  # the backticks are Markdown, not command substitution
         {
           printf 'Consolidates every migration file into `%s`.\n\n' "$(basename "$NEW_BASELINE")"
           printf 'Metadata-only: `%s squash` reconciled `supabase_migrations.schema_migrations` on local and the linked project, and gated the baseline on a clean `supabase db diff --linked --schema public`. The `public` schema, RLS, data and storage are untouched.\n\n' "$SELF"
@@ -2311,13 +2354,13 @@ cmd_repair() {
         1) if deep_check_found_missing; then
              warn "The local schema is MISSING ${DDB_DEEP_DROPS} object(s) the migration files declare."
              more "Each line names something the files define and your database lacks:"
-             deep_diff_missing_text | sed 's/^/      /' | head -30 >&2
+             deep_diff_missing_text | sed 's/^/      /' | first_lines 30 >&2
              more "Fix it with: ${REPAIR_CMD} --local"
              exit 1
            fi
            log "Nothing missing. Your DB also carries objects this tree's migrations do not"
            echo "  declare - normal when several worktrees share one database:"
-           deep_diff_text | head -20
+           deep_diff_text | first_lines 20
            exit 0 ;;
         *) abort "Could not run the differ. Is the local stack up ('${DEV_CMD}') and docker healthy?" ;;
       esac
