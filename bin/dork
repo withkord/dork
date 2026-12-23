@@ -90,7 +90,7 @@ Usage: $PROG <command>
 
 Project config lives in .dork.sh at the repo root (see '$PROG init').
 EOF
-  exit 1
+  exit "${1:-1}"
 }
 
 # --- Repo + config resolution -----------------------------------------------
@@ -436,14 +436,32 @@ exec_agent() {
 
 # --- Ports + worktree bookkeeping -------------------------------------------
 
+# The id of the worktree the current directory is in ("" = not in one).
+# Tried against both the logical and the physical cwd: git reports REPO_ROOT
+# with symlinks resolved, so a shell that got here through a symlink (macOS:
+# /tmp -> /private/tmp) only matches physically.
 infer_worktree_name() {
-  local cwd
-  cwd="$(pwd)"
-  if [[ "$cwd" == "$WORKTREE_DIR/"* ]]; then
-    echo "$cwd" | sed "s|$WORKTREE_DIR/||" | cut -d'/' -f1
-  else
-    echo ""
-  fi
+  local cwd rest
+  for cwd in "$PWD" "$(pwd -P)"; do
+    if [[ "$cwd" == "$WORKTREE_DIR/"* ]]; then
+      rest="${cwd#"$WORKTREE_DIR"/}"
+      echo "${rest%%/*}"
+      return 0
+    fi
+  done
+  echo ""
+}
+
+# Worktree ids come straight off the command line and are joined onto
+# WORKTREE_DIR, and `kill` then hands that path to `git worktree remove
+# --force` and `rm -rf`. So an id is one path component and nothing else:
+# no separators, no '.'/'..', no leading '-'.
+require_worktree_id() {
+  case "${1:-}" in
+    ''|.|..|*/*|-*)
+      echo >&2 "[dork] Invalid worktree id: '${1:-}' (expected a port, e.g. $BASE_PORT)"
+      return 1 ;;
+  esac
 }
 
 get_port() {
@@ -456,14 +474,24 @@ is_port_in_use() {
   lsof -i :"$1" -sTCP:LISTEN &>/dev/null
 }
 
+# Stop whatever listens on the port: SIGTERM first so a dev server can shut
+# its children down, SIGKILL for anything still listening a second later.
 kill_port() {
-  local port="$1"
+  local port="$1" pids i
   command -v lsof >/dev/null 2>&1 || return 0
-  if is_port_in_use "$port"; then
-    echo "[dork] Stopping dev server on port $port"
-    lsof -ti :"$port" -sTCP:LISTEN | xargs kill -9 2>/dev/null || true
-    sleep 1
-  fi
+  is_port_in_use "$port" || return 0
+  echo "[dork] Stopping dev server on port $port"
+  pids="$(lsof -ti :"$port" -sTCP:LISTEN 2>/dev/null || true)"
+  # shellcheck disable=SC2086  # one pid per word, on purpose
+  if [[ -n "$pids" ]]; then kill $pids 2>/dev/null || true; fi
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    is_port_in_use "$port" || return 0
+    sleep 0.1
+  done
+  pids="$(lsof -ti :"$port" -sTCP:LISTEN 2>/dev/null || true)"
+  # shellcheck disable=SC2086
+  if [[ -n "$pids" ]]; then kill -9 $pids 2>/dev/null || true; fi
+  sleep 1
 }
 
 find_free_port() {
@@ -494,6 +522,7 @@ find_free_ports() {
 
 remove_one_worktree() {
   local name="${1:?Missing worktree id}"
+  require_worktree_id "$name" || return 1
   local wt_path="$WORKTREE_DIR/$name"
 
   if [[ ! -d "$wt_path" ]]; then
@@ -501,19 +530,39 @@ remove_one_worktree() {
     return 1
   fi
 
+  # .worktree-port sits inside the worktree, where anything can rewrite it,
+  # and its content picks the process that gets killed. Only act on a plain
+  # unprivileged port number.
   local port
   port="$(get_port "$wt_path")"
-  [[ -n "$port" ]] && kill_port "$port"
+  if [[ "$port" =~ ^[1-9][0-9]{3,4}$ ]] && (( port >= 1024 && port <= 65535 )); then
+    kill_port "$port"
+  elif [[ -n "$port" ]]; then
+    echo >&2 "[dork] Ignoring $wt_path/.worktree-port: not a port number — no dev server stopped."
+  fi
 
   local branch
   branch="$(git -C "$wt_path" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")"
 
   echo "[dork] Removing worktree $name"
-  git -C "$REPO_ROOT" worktree remove "$wt_path" --force 2>/dev/null || rm -rf "$wt_path"
+  if ! git -C "$REPO_ROOT" worktree remove --force "$wt_path" 2>/dev/null; then
+    # git refused (locked, submodules, lock contention between parallel
+    # kills). Remove the directory, then prune the now-dangling registration:
+    # without that git still counts the branch as checked out and the
+    # `branch -D` below fails, leaving a branch the next `new` trips over.
+    # (A locked worktree is never pruned, hence the unlock.)
+    git -C "$REPO_ROOT" worktree unlock "$wt_path" 2>/dev/null || true
+    rm -rf "$wt_path"
+    git -C "$REPO_ROOT" worktree prune 2>/dev/null || true
+  fi
 
   if [[ -n "$branch" && "$branch" != "HEAD" && "$branch" != "$MAIN_BRANCH" ]]; then
     if git -C "$REPO_ROOT" rev-parse --verify "$branch" &>/dev/null; then
-      git -C "$REPO_ROOT" branch -D "$branch" 2>/dev/null && echo "  Deleted branch '$branch'" || true
+      if git -C "$REPO_ROOT" branch -D "$branch" >/dev/null 2>&1; then
+        echo "  Deleted branch '$branch'"
+      else
+        echo >&2 "[dork] Could not delete branch '$branch' — remove it with: git branch -D $branch"
+      fi
     fi
   fi
 
@@ -578,8 +627,14 @@ ghostty_origin_term_id() {
   osascript -e 'tell application "Ghostty" to get id of focused terminal of selected tab of front window as text' 2>/dev/null || echo ""
 }
 
+# Escape a string for an AppleScript "..." literal (backslash and quote).
+as_escape() {
+  printf '%s' "$1" | sed 's/[\\"]/\\&/g'
+}
+
 ghostty_select_term_script() {
-  local target_term_id="$1"
+  local target_term_id
+  target_term_id="$(as_escape "$1")"
   cat <<EOF
       set currentTerm to missing value
       if "$target_term_id" is not "" then
@@ -602,21 +657,33 @@ EOF
 # Splits the given Ghostty term right (dev server) and that new pane down
 # (plain shell), so every worktree gets the same layout (agent | dev / shell).
 ghostty_split_dev_and_shell() {
-  local target_term_id="${1:?}" wt_path="${2:?}" dev_cmd="${3:-}"
+  # An empty term id is fine: the script then falls back to the focused pane.
+  local target_term_id="${1:-}" wt_path="${2:?}" dev_cmd="${3:-}"
 
-  local dev_input="cd $wt_path"
-  [[ -n "$dev_cmd" ]] && dev_input="cd $wt_path && $dev_cmd"
+  # Two layers of quoting: the text is typed at a shell prompt (so the path
+  # is shell-quoted) from inside an AppleScript string literal (so the whole
+  # line is escaped for that). The dev command is shell code by design and is
+  # typed as written.
+  local cd_input dev_input
+  cd_input="cd $(printf '%q' "$wt_path")"
+  dev_input="$cd_input"
+  [[ -n "$dev_cmd" ]] && dev_input="$cd_input && $dev_cmd"
 
   osascript -e "
     tell application \"Ghostty\"
 $(ghostty_select_term_script "$target_term_id")
       set devTerm to split currentTerm direction right
-      input text \"$dev_input\" & return to devTerm
+      input text \"$(as_escape "$dev_input")\" & return to devTerm
       delay 0.5
       set plainTerm to split devTerm direction down
-      input text \"cd $wt_path\" & return to plainTerm
+      input text \"$(as_escape "$cd_input")\" & return to plainTerm
     end tell
-  "
+  " || {
+    # The worktree exists and the agent is about to start: a failed split
+    # (no automation permission, Ghostty without AppleScript) is not a
+    # reason to abandon both.
+    echo >&2 "[dork] Could not split Ghostty — run the dev pane yourself: $dev_input"
+  }
 }
 
 ghostty_tile() {
@@ -640,8 +707,8 @@ ghostty_tile() {
   # means all N installs run concurrently across panes. Each spawned pane gets
   # its own Ghostty term id because by the time _init-port runs, focus has
   # likely moved to the last-created split.
-  local init="cd $REPO_ROOT && $DORK_BIN _init-port"
-  local init_suffix
+  local init init_suffix
+  init="$(as_escape "cd $(printf '%q' "$REPO_ROOT") && $(printf '%q' "$DORK_BIN") _init-port")"
   init_suffix="$(init_port_suffix "$agent" "$yolo")"
 
   if [[ "$count" == "2" ]]; then
@@ -690,7 +757,11 @@ tmux_split_dev_and_shell() {
   local orig dev
   orig="$(tmux display-message -p '#{pane_id}')"
   dev="$(tmux split-window -h -c "$wt_path" -P -F '#{pane_id}')"
-  [[ -n "$dev_cmd" ]] && tmux send-keys -t "$dev" "$dev_cmd" Enter
+  if [[ -n "$dev_cmd" ]]; then
+    # -l: type the command literally, so no word of it is read as a key name.
+    tmux send-keys -t "$dev" -l "$dev_cmd"
+    tmux send-keys -t "$dev" Enter
+  fi
   tmux split-window -v -t "$dev" -c "$wt_path" >/dev/null
   tmux select-pane -t "$orig"
 }
@@ -713,7 +784,8 @@ tmux_tile() {
 
   for (( i=1; i<count; i++ )); do
     pane="$(tmux split-window -t "$orig" -c "$REPO_ROOT" -P -F '#{pane_id}')"
-    tmux send-keys -t "$pane" "$DORK_BIN _init-port ${ports[$i]} ''$init_suffix" Enter
+    tmux send-keys -t "$pane" -l "$(printf '%q' "$DORK_BIN") _init-port ${ports[$i]} ''$init_suffix"
+    tmux send-keys -t "$pane" Enter
     tmux select-layout -t "$orig" tiled >/dev/null
   done
   tmux select-pane -t "$orig"
@@ -759,7 +831,7 @@ cmd_new_or_tile() {
   # usage() writes to stdout, so it can't run inside the parse subshell below.
   local arg
   for arg in "$@"; do
-    case "$arg" in -h|--help) usage ;; esac
+    case "$arg" in -h|--help) usage 0 ;; esac
   done
 
   local parsed agent count
@@ -905,6 +977,14 @@ drop_stale_remote_ref() {
   git -C "$wt_path" update-ref -d "refs/remotes/origin/$branch" 2>/dev/null || true
 }
 
+# Head commits of the merged PRs opened from <branch>, one per line. Empty
+# whenever gh cannot say: not installed, not authenticated, offline.
+merged_pr_tips() {
+  local wt_path="${1:?}" branch="${2:?}"
+  command -v gh >/dev/null 2>&1 || return 0
+  (cd "$wt_path" && gh pr list --head "$branch" --state merged --json headRefOid --jq '.[].headRefOid' 2>/dev/null) || true
+}
+
 # Keep origin/<branch> alive between PRs. After the local branch has been
 # fast-forwarded or reset to the trunk, a remote branch that survived the
 # merge still points at the pre-merge tip, which breaks plain `git pull` /
@@ -934,9 +1014,9 @@ realign_remote_branch() {
     local safe=""
     if git -C "$wt_path" merge-base --is-ancestor "$remote_tip" "$MAIN_BRANCH" 2>/dev/null; then
       safe=1
-    elif command -v gh >/dev/null 2>&1; then
+    else
       local merged_tips
-      merged_tips="$(cd "$wt_path" && gh pr list --head "$branch" --state merged --json headRefOid --jq '.[].headRefOid' 2>/dev/null || true)"
+      merged_tips="$(merged_pr_tips "$wt_path" "$branch")"
       if [[ -n "$merged_tips" ]] && grep -qx "$remote_tip" <<<"$merged_tips"; then
         safe=1
       fi
@@ -1010,11 +1090,9 @@ sync_one_worktree() {
   # between PRs), a deleted one is simply re-created by the next push. Any
   # check that fails falls through to the merge path below, which is never
   # destructive.
-  local head merged_tips=""
+  local head merged_tips
   head="$(git -C "$wt_path" rev-parse HEAD)"
-  if command -v gh >/dev/null 2>&1; then
-    merged_tips="$(cd "$wt_path" && gh pr list --head "$branch" --state merged --json headRefOid --jq '.[].headRefOid' 2>/dev/null || true)"
-  fi
+  merged_tips="$(merged_pr_tips "$wt_path" "$branch")"
   if [[ -n "$merged_tips" ]] && grep -qx "$head" <<<"$merged_tips"; then
     local stashed=""
     if [[ -n "$(git -C "$wt_path" status --porcelain)" ]]; then
@@ -1081,6 +1159,7 @@ cmd_sync() {
     else
       local arg
       for arg in "$@"; do
+        require_worktree_id "$arg" || exit 1
         targets+=("$WORKTREE_DIR/$arg")
       done
     fi
@@ -1136,7 +1215,9 @@ open_url() {
 # right after a sync rebase, and is an ordinary create for a never-pushed
 # branch (autoSetupRemote sets tracking).
 cmd_pr() {
-  local title="${1:-}"
+  # All args form the title, so an unquoted `dork pr Fix the thing` is not
+  # silently cut down to "Fix".
+  local title="$*"
 
   if ! command -v gh >/dev/null 2>&1; then
     echo >&2 "[dork] '$PROG pr' needs the GitHub CLI (gh) — https://cli.github.com"
@@ -1277,6 +1358,50 @@ EOF
 
 # --- init --------------------------------------------------------------------
 
+# Shared by the two .claude/settings.json edits below (python, prepended to
+# each script). A settings file that is not a JSON object is an error the
+# user has to see - exit 2 - never "nothing to do" (exit 3). The write goes
+# through a temp file so an interrupted run cannot truncate the settings.
+SETTINGS_PY='
+import json, os, sys, tempfile
+
+SETTINGS = os.path.join(os.environ["REPO_ROOT"], ".claude", "settings.json")
+
+def load_settings():
+    if not os.path.exists(SETTINGS):
+        return {}
+    try:
+        with open(SETTINGS) as f:
+            data = json.load(f)
+    except ValueError as e:
+        sys.stderr.write("[dork] %s is not valid JSON (%s) - left untouched.\n" % (SETTINGS, e))
+        sys.exit(2)
+    if not isinstance(data, dict):
+        sys.stderr.write("[dork] %s is not a JSON object - left untouched.\n" % SETTINGS)
+        sys.exit(2)
+    return data
+
+def save_settings(data):
+    d = os.path.dirname(SETTINGS)
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".settings.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+        if os.path.exists(SETTINGS):
+            os.chmod(tmp, os.stat(SETTINGS).st_mode & 0o777)
+        else:
+            os.chmod(tmp, 0o644)
+        os.replace(tmp, SETTINGS)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+'
+
 # Merge the starter Claude Code permission set (claude/permissions.json in
 # the dork checkout) into the repo's .claude/settings.json. Additive only:
 # existing entries are never removed or reordered. The allow list cuts
@@ -1294,44 +1419,33 @@ merge_starter_permissions() {
     echo >&2 "[dork] python3 not found — skipped the permission set."
     return 1
   fi
-  if REPO_ROOT="$REPO_ROOT" STARTER="$starter" python3 - <<'PYEOF'
-import json, os, sys
-
+  local rc=0
+  REPO_ROOT="$REPO_ROOT" STARTER="$starter" python3 -c "$SETTINGS_PY"'
 with open(os.environ["STARTER"]) as f:
     starter = json.load(f)["permissions"]
 
-path = os.path.join(os.environ["REPO_ROOT"], ".claude", "settings.json")
-settings = {}
-if os.path.exists(path):
-    with open(path) as f:
-        settings = json.load(f)
-
+settings = load_settings()
 perms = settings.setdefault("permissions", {})
 added = 0
 for key in ("allow", "deny"):
     existing = perms.setdefault(key, [])
-    have = set(existing)
     for entry in starter.get(key, []):
-        if entry not in have:
+        if entry not in existing:
             existing.append(entry)
             added += 1
 
 if added == 0:
-    sys.exit(1)  # everything already present
-
-os.makedirs(os.path.dirname(path), exist_ok=True)
-with open(path, "w") as f:
-    json.dump(settings, f, indent=2)
-    f.write("\n")
-print(added)
-PYEOF
-  then
-    echo "[dork] Merged the starter permission set into .claude/settings.json"
-    return 0
-  else
-    echo "[dork] Starter permission set already present — nothing to add."
-    return 1
-  fi
+    sys.exit(3)  # everything already present
+save_settings(settings)
+' || rc=$?
+  case "$rc" in
+    0) echo "[dork] Merged the starter permission set into .claude/settings.json"
+       return 0 ;;
+    3) echo "[dork] Starter permission set already present — nothing to add."
+       return 1 ;;
+    *) echo >&2 "[dork] Could not merge the starter permission set into .claude/settings.json."
+       return 1 ;;
+  esac
 }
 
 # Set up the current repo for dork. Everything init writes is meant to be
@@ -1411,10 +1525,15 @@ EOF
   touch "$gi"
   local wt_rel=".dork/worktrees/"
   if [[ -n "${DORK_WORKTREE_DIR:-}" ]]; then
-    wt_rel="${DORK_WORKTREE_DIR#"$REPO_ROOT"/}/"
+    if [[ "$DORK_WORKTREE_DIR" == "$REPO_ROOT"/* ]]; then
+      wt_rel="${DORK_WORKTREE_DIR#"$REPO_ROOT"/}/"
+    else
+      wt_rel=""   # worktrees live outside the repo: nothing to ignore
+    fi
   fi
   local line
   for line in "$wt_rel" ".worktree-port"; do
+    [[ -n "$line" ]] || continue
     if ! grep -qxF "$line" "$gi"; then
       [[ -z "$added" ]] && printf '\n# dork worktrees\n' >> "$gi"
       printf '%s\n' "$line" >> "$gi"
@@ -1435,34 +1554,30 @@ EOF
       wrote=1
     fi
     if command -v python3 >/dev/null 2>&1; then
-      if REPO_ROOT="$REPO_ROOT" python3 - <<'PYEOF'
-import json, os, sys
-
-path = os.path.join(os.environ["REPO_ROOT"], ".claude", "settings.json")
+      local wire_rc=0
+      # shellcheck disable=SC2016  # $CLAUDE_PROJECT_DIR is Claude Code's to expand, not ours
+      REPO_ROOT="$REPO_ROOT" python3 -c "$SETTINGS_PY"'
 entry = {
     "matcher": "Edit|Write|MultiEdit|NotebookEdit",
     "hooks": [{
         "type": "command",
-        "command": 'f="$CLAUDE_PROJECT_DIR/.claude/hooks/block-main-repo-edits.py"; if [ -f "$f" ]; then python3 "$f"; else exit 0; fi',
+        "command": "f=\"$CLAUDE_PROJECT_DIR/.claude/hooks/block-main-repo-edits.py\"; if [ -f \"$f\" ]; then python3 \"$f\"; else exit 0; fi",
         "statusMessage": "Checking edit stays in the worktree",
     }],
 }
-settings = {}
-if os.path.exists(path):
-    with open(path) as f:
-        settings = json.load(f)
+settings = load_settings()
 pre = settings.setdefault("hooks", {}).setdefault("PreToolUse", [])
 if any("block-main-repo-edits" in json.dumps(e) for e in pre):
-    sys.exit(1)  # already wired
+    sys.exit(3)  # already wired
 pre.append(entry)
-with open(path, "w") as f:
-    json.dump(settings, f, indent=2)
-    f.write("\n")
-PYEOF
-      then
-        echo "[dork] Wired the worktree guard into .claude/settings.json"
-        wrote=1
-      fi
+save_settings(settings)
+' || wire_rc=$?
+      case "$wire_rc" in
+        0) echo "[dork] Wired the worktree guard into .claude/settings.json"
+           wrote=1 ;;
+        3) ;;
+        *) echo >&2 "[dork] Could not wire the worktree guard into .claude/settings.json — add the PreToolUse hook by hand." ;;
+      esac
     else
       echo "[dork] python3 not found — skipped wiring .claude/settings.json (the hook needs python3 anyway)"
     fi
@@ -1502,6 +1617,11 @@ PYEOF
 
 cmd_update() {
   if [[ -d "$DORK_HOME/.git" ]]; then
+    if ! git -C "$DORK_HOME" symbolic-ref -q HEAD >/dev/null; then
+      echo >&2 "[dork] $DORK_HOME is pinned to $(git -C "$DORK_HOME" rev-parse --short HEAD) (installed with DORK_REF)."
+      echo >&2 "[dork] Re-run install.sh with the DORK_REF you want, or 'git -C $DORK_HOME checkout <branch>' to follow a branch again."
+      exit 1
+    fi
     echo "[dork] Updating $DORK_HOME"
     git -C "$DORK_HOME" pull --ff-only
   elif [[ "$DORK_HOME" == */node_modules/* ]]; then
@@ -1530,6 +1650,6 @@ case "$1" in
   flow)        require_repo || { BASE_PORT=3001; MAX_PORT=3008; }; cmd_flow ;;
   update)      cmd_update ;;
   version|--version|-v) echo "dork $DORK_VERSION" ;;
-  help|--help|-h) usage ;;
+  help|--help|-h) usage 0 ;;
   *)           usage ;;
 esac
