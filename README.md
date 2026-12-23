@@ -27,6 +27,20 @@ Or via npm: `npm install -g @withkord/dork`. Or from a clone:
 `git clone https://github.com/withkord/dork && ./dork/install.sh`.
 Update any time with `dork update` (it detects how dork was installed).
 
+Rather read it first, or pin what you install? The installer takes a
+`DORK_REF` (branch, tag or commit) and leaves the checkout on exactly that:
+
+```sh
+curl -fsSLo install.sh https://raw.githubusercontent.com/withkord/dork/main/install.sh
+less install.sh                       # it is ~150 lines
+DORK_REF=<commit-sha> bash install.sh # omit DORK_REF to follow main
+```
+
+A pinned install stays put: `dork update` says so instead of pulling, and you
+move it by re-running the installer with a new `DORK_REF`. (`DORK_HOME`,
+`DORK_REPO_URL` and `DORK_LAUNCHER_NAME` are the other knobs; see the header of
+[`install.sh`](install.sh).)
+
 **Requirements:** git ≥ 2.31 and bash. Optional but recommended: [`gh`](https://cli.github.com)
 (for `dork pr` and merge detection), [Claude Code](https://claude.com/claude-code)
 (the default agent) or [Codex](https://developers.openai.com/codex/cli)
@@ -120,7 +134,10 @@ worktree: resolve there, `git rebase --continue`, re-run sync.
 
 ## Configuration (`.dork.sh`)
 
-A plain bash file at the repo root, sourced by dork. Commit it. All keys are
+A plain bash file at the repo root, sourced by dork. Commit it. Because it is
+sourced, it is code: every `dork` command run inside a repo executes that
+repo's `.dork.sh` with your privileges, exactly as running its `Makefile` or
+`npm install` would. Review it in repos you did not write. All keys are
 optional — with no config at all, dork installs dependencies for every tracked
 lockfile it finds (see below), runs `PORT=<port> <pm> run dev` when the root
 `package.json` has a `dev` script, copies `.env` / `.env.local` into each
@@ -303,6 +320,37 @@ ACL reset), `DORK_DB_ACL_RESET_ROLES` (roles it revokes from; default
 `anon,authenticated,service_role` - the ones Supabase's default privileges
 grant to).
 
+## Security notes
+
+- **`.dork.sh` is executed, not parsed** (see Configuration). The same goes
+  for the commands it names: `DORK_DEV_CMD`, `DORK_INSTALL_CMD` and the agent
+  commands are run through a shell.
+- **The starter deny rules are a guardrail, not a sandbox.** Claude Code
+  matches a Bash rule against the command text, so `git push` is refused
+  while `git -C . push` is not, and the allow list includes interpreters and
+  runners (`python3`, `node`, `npx`, `env`, `xargs`, `find`) that can run
+  anything. The set stops the mistakes an agent usually makes; it does not
+  contain a determined or confused one. For that, use the agent's own
+  sandbox, and treat `dork yolo` accordingly.
+- **The worktree guard hook is the same kind of thing**: it catches file edits
+  aimed at the main checkout or another worktree (symlinks resolved), sees
+  only the file tools, and deliberately allows the edit when it cannot tell
+  (malformed input, no git).
+- **`dork kill` stops whatever listens on the worktree's port** - SIGTERM,
+  then SIGKILL a second later - without checking that it is your dev server.
+  It only acts on a plain port number (1024-65535) read from the worktree's
+  `.worktree-port`, and worktree ids are single path components, so
+  `dork kill ../x` is refused rather than resolved.
+
+## Development
+
+`npm test` (or `./test/run.sh`) is the one command that verifies the repo:
+`bash -n`, [shellcheck](https://www.shellcheck.net) on every script, the
+offline tests (throwaway repos in a temp dir; no network, no terminal, no
+agent), and - only when docker is reachable - `test/db-catchup.sh`. It also
+runs before `npm publish`. The scripts target bash 3.2 (what macOS ships as
+`/bin/bash`) and the BSD and GNU userlands alike.
+
 ## Upgrading to 0.5
 
 Worktrees moved from `.claude/worktrees/` to `.dork/worktrees/` — they were never
@@ -323,7 +371,8 @@ the new `.gitignore` entry.
 ## Notes & limitations
 
 - `test/install-detect.sh` covers dependency detection against throwaway repos
-  (needs only git).
+  (needs only git); `test/worktree-lifecycle.sh` runs init, new, sync, pr and
+  kill against a throwaway repo with a local bare `origin`.
 - Worktrees live under `.dork/worktrees/<port>` inside the repo (gitignored);
   the port doubles as the worktree/branch id.
 - Pane tiling drives Ghostty via AppleScript (macOS) or tmux (anywhere). In
@@ -335,8 +384,8 @@ the new `.gitignore` entry.
   host. Without `gh`, sync still fast-forwards and rebases; it just can't
   detect merged PRs.
 - Repo paths containing spaces are not supported in tiled mode.
-- `dork kill` force-kills whatever listens on the worktree's port — keep your
-  dork port ranges away from ports other services use.
+- `dork kill` stops whatever listens on the worktree's port (SIGTERM, then
+  SIGKILL) — keep your dork port ranges away from ports other services use.
 
 ## License
 
