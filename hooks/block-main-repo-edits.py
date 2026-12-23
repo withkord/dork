@@ -6,7 +6,16 @@ path lives in the MAIN checkout (or a sibling worktree) instead of this worktree
 lands the work on the wrong branch. This hook blocks that.
 
 Exit codes: 2 = block the tool call (stderr is shown to Claude); 0 = allow.
-Fails OPEN (exit 0) on any error or ambiguity so a hiccup never wedges editing.
+
+Fails OPEN (exit 0) on any error or ambiguity - malformed input, no git, not a
+repository - so a hiccup never wedges editing. That is the right way round
+because this is a guard against MISTAKES, not a security boundary: it only
+sees the file tools (Edit/Write/NotebookEdit), and a shell command can write
+anywhere. Deny rules and the agent's sandbox are what constrain a hostile or
+confused agent; this hook only keeps honest edits on the right branch.
+
+Paths are compared with symlinks resolved, so reaching the main checkout
+through a symlink (or /tmp vs /private/tmp on macOS) does not slip past.
 """
 
 import json
@@ -31,40 +40,70 @@ def under(child, parent):
     return child == parent or child.startswith(parent + os.sep)
 
 
+def other_worktrees(cwd, worktree_top):
+    """Roots of every other checkout of this repo, wherever it lives."""
+    roots = []
+    try:
+        listing = git(cwd, "worktree", "list", "--porcelain")
+    except Exception:
+        return roots
+    for line in listing.splitlines():
+        if line.startswith("worktree "):
+            root = os.path.realpath(line[len("worktree "):])
+            if root != worktree_top:
+                roots.append(root)
+    return roots
+
+
 def main():
     try:
         payload = json.load(sys.stdin)
     except Exception:
         return 0
-
-    tool_input = payload.get("tool_input") or {}
-    target = tool_input.get("file_path") or tool_input.get("notebook_path")
-    if not target:
+    if not isinstance(payload, dict):
         return 0
 
-    cwd = payload.get("cwd") or os.getcwd()
+    tool_input = payload.get("tool_input")
+    if not isinstance(tool_input, dict):
+        return 0
+    target = tool_input.get("file_path") or tool_input.get("notebook_path")
+    if not target or not isinstance(target, str):
+        return 0
+
+    cwd = payload.get("cwd")
+    if not cwd or not isinstance(cwd, str):
+        cwd = os.getcwd()
     if not os.path.isabs(target):
         target = os.path.join(cwd, target)
-    target = os.path.normpath(target)
+    # realpath, not normpath: resolve symlinks (it copes with a file that does
+    # not exist yet), so the comparison below is between physical paths.
+    target = os.path.realpath(target)
 
     try:
-        worktree_top = os.path.normpath(git(cwd, "rev-parse", "--show-toplevel"))
+        worktree_top = os.path.realpath(git(cwd, "rev-parse", "--show-toplevel"))
         common = git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
     except Exception:
         return 0  # not a git repo / git unavailable — never block
 
-    common = os.path.normpath(common)
+    common = os.path.realpath(common)
     main_root = os.path.dirname(common) if os.path.basename(common) == ".git" else common
 
     # Not a linked worktree (we're in the main checkout) — nothing to guard.
     if worktree_top == main_root:
         return 0
 
-    # Block only edits under the main root that fall OUTSIDE this worktree —
-    # i.e. the main checkout or a sibling worktree. Edits inside the active
+    # Block edits that land in another checkout of this repo: the main one, or
+    # a sibling worktree (including one kept outside the main checkout). The
+    # deepest root containing the target is the checkout it belongs to, which
+    # keeps a worktree nested under the main root (.dork/worktrees/<port>)
+    # distinct from the main checkout around it. Edits inside the active
     # worktree, /tmp, or anywhere else are allowed.
-    if under(target, main_root) and not under(target, worktree_top):
-        rel = os.path.relpath(target, main_root)
+    owner = ""
+    for root in [main_root, worktree_top] + other_worktrees(cwd, worktree_top):
+        if under(target, root) and len(root) > len(owner):
+            owner = root
+    if owner and owner != worktree_top:
+        rel = os.path.relpath(target, owner)
         suggested = os.path.join(worktree_top, rel)
         sys.stderr.write(
             "BLOCKED: this edit targets the main checkout / another worktree, "
